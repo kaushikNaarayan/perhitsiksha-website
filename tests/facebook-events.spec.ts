@@ -1,5 +1,10 @@
 import { test, expect } from '@playwright/test';
 import type { Locator, Page } from '@playwright/test';
+import {
+  EVENTS_WITHOUT_ALBUM,
+  EVENTS_WITH_ALBUM,
+  serveEvents,
+} from './fixtures/album-events';
 
 const FIRST_CARD_READY_DIAGNOSTIC =
   'Events carousel first-card semantic content is not ready';
@@ -143,47 +148,49 @@ test.describe('Facebook Events - EventsCarousel', () => {
   });
 });
 
+// pw-tqfz: these tests used to silently skip on "no album/video events
+// found in current data" — but the data always had both (checked directly:
+// facebook-events.json currently has 4 album + 3 video events). The skips
+// fired because the DETECTION locators were stale (icon-library migration,
+// a badge copy change, class-substring locators that never matched any
+// component's actual className — see pw-goht for the same drift class).
+// Fixed those locators with data-testid hooks. The carousel shows one
+// event at a time and auto-rotates, so these helpers actively navigate to
+// an event of the required type with the Next button rather than hoping
+// the current index happens to be one — and THROW (fail the job loudly)
+// if no such event turns up within a full rotation, instead of skipping.
+// "we could not test this" and "this works" must not look identical.
+async function navigateToEventType(
+  page: Page,
+  testId: string,
+  maxClicks = 9
+) {
+  const target = page.locator(`[data-testid="${testId}"]`).first();
+  for (let i = 0; i < maxClicks; i++) {
+    if (await target.isVisible({ timeout: 1000 }).catch(() => false))
+      return target;
+    await page
+      .locator('button[aria-label="Next event"]')
+      .click({ timeout: 2000 })
+      .catch(() => {
+        // Single-event data has no Next button at all — that's still "not
+        // found", not a hang; fall through to the loud error below.
+      });
+    await page.waitForTimeout(150);
+  }
+  throw new Error(
+    `No event with [data-testid="${testId}"] found after a full carousel rotation. ` +
+      `facebook-events.json may have lost its album/video events — check the ` +
+      `"Sync Facebook Events" workflow (pw-tqfz).`
+  );
+}
+
 test.describe('Facebook Events - Album Gallery Modal', () => {
   test.beforeEach(async ({ page }) => {
+    const served = await serveEvents(page, EVENTS_WITH_ALBUM);
     await openReadyEventsCarousel(page);
+    expect(served.count, 'fixture events were not served').toBeGreaterThan(0);
   });
-
-  // pw-tqfz: these tests used to silently skip on "no album/video events
-  // found in current data" — but the data always had both (checked directly:
-  // facebook-events.json currently has 4 album + 3 video events). The skips
-  // fired because the DETECTION locators were stale (icon-library migration,
-  // a badge copy change, class-substring locators that never matched any
-  // component's actual className — see pw-goht for the same drift class).
-  // Fixed those locators with data-testid hooks. The carousel shows one
-  // event at a time and auto-rotates, so these helpers actively navigate to
-  // an event of the required type with the Next button rather than hoping
-  // the current index happens to be one — and THROW (fail the job loudly)
-  // if no such event turns up within a full rotation, instead of skipping.
-  // "we could not test this" and "this works" must not look identical.
-  async function navigateToEventType(
-    page: Page,
-    testId: string,
-    maxClicks = 9
-  ) {
-    const target = page.locator(`[data-testid="${testId}"]`).first();
-    for (let i = 0; i < maxClicks; i++) {
-      if (await target.isVisible({ timeout: 1000 }).catch(() => false))
-        return target;
-      await page
-        .locator('button[aria-label="Next event"]')
-        .click({ timeout: 2000 })
-        .catch(() => {
-          // Single-event data has no Next button at all — that's still "not
-          // found", not a hang; fall through to the loud error below.
-        });
-      await page.waitForTimeout(150);
-    }
-    throw new Error(
-      `No event with [data-testid="${testId}"] found after a full carousel rotation. ` +
-        `facebook-events.json may have lost its album/video events — check the ` +
-        `"Sync Facebook Events" workflow (pw-tqfz).`
-    );
-  }
 
   test('opens gallery modal when clicking album event', async ({ page }) => {
     await navigateToEventType(page, 'album-badge');
@@ -194,8 +201,7 @@ test.describe('Facebook Events - Album Gallery Modal', () => {
     const galleryModal = page.locator('[data-testid="gallery-modal"]');
     await expect(galleryModal).toBeVisible();
 
-    const mediaCounter = page.locator('text=/\\d+ \\/ \\d+/');
-    await expect(mediaCounter).toBeVisible();
+    await expect(page.locator('text=/1 \\/ 3/')).toBeVisible();
 
     const closeButton = page.locator('button[aria-label="Close gallery"]');
     await closeButton.click();
@@ -216,24 +222,22 @@ test.describe('Facebook Events - Album Gallery Modal', () => {
       .textContent();
 
     const nextButton = page.locator('button[aria-label="Next image"]');
-    if (await nextButton.isVisible()) {
-      await nextButton.click();
-      await page.waitForTimeout(300);
+    await nextButton.click();
+    await page.waitForTimeout(300);
 
-      const newCounter = await page
-        .locator('text=/\\d+ \\/ \\d+/')
-        .textContent();
-      expect(newCounter).not.toBe(initialCounter);
+    const newCounter = await page
+      .locator('text=/\\d+ \\/ \\d+/')
+      .textContent();
+    expect(newCounter).not.toBe(initialCounter);
 
-      const prevButton = page.locator('button[aria-label="Previous image"]');
-      await prevButton.click();
-      await page.waitForTimeout(300);
+    const prevButton = page.locator('button[aria-label="Previous image"]');
+    await prevButton.click();
+    await page.waitForTimeout(300);
 
-      const backCounter = await page
-        .locator('text=/\\d+ \\/ \\d+/')
-        .textContent();
-      expect(backCounter).toBe(initialCounter);
-    }
+    const backCounter = await page
+      .locator('text=/\\d+ \\/ \\d+/')
+      .textContent();
+    expect(backCounter).toBe(initialCounter);
 
     const closeButton = page.locator('button[aria-label="Close gallery"]');
     await closeButton.click();
@@ -265,19 +269,23 @@ test.describe('Facebook Events - Album Gallery Modal', () => {
     const paginationDots = galleryModal.locator(
       'button[aria-label*="Go to image"]'
     );
-    const dotCount = await paginationDots.count();
-
-    if (dotCount > 1) {
-      await paginationDots.nth(1).click();
-      await page.waitForTimeout(300);
-
-      const counter = await page.locator('text=/2 \\/ \\d+/').textContent();
-      expect(counter).toContain('2 /');
-    }
+    await expect(paginationDots).toHaveCount(3);
+    await paginationDots.nth(1).click();
+    await expect(page.locator('text=/2 \\/ \\d+/')).toBeVisible();
 
     const closeButton = page.locator('button[aria-label="Close gallery"]');
     await closeButton.click();
   });
+});
+
+test('album navigation rejects events that hold no album', async ({ page }) => {
+  const served = await serveEvents(page, EVENTS_WITHOUT_ALBUM);
+  await openReadyEventsCarousel(page);
+  expect(served.count, 'fixture events were not served').toBeGreaterThan(0);
+
+  await expect(navigateToEventType(page, 'album-badge')).rejects.toThrow(
+    'No event with [data-testid="album-badge"]'
+  );
 });
 
 test.describe('Facebook Events - Video Modal', () => {
